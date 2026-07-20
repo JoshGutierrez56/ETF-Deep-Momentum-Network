@@ -10,19 +10,17 @@ Key methodology:
 5. Walk-forward validation
 """
 
+import argparse
+import json
+from pathlib import Path
+import warnings
+
+import matplotlib
+matplotlib.use("Agg")
+import matplotlib.pyplot as plt
 import numpy as np
 import pandas as pd
-import matplotlib.pyplot as plt
-from datetime import datetime
-import warnings
 warnings.filterwarnings('ignore')
-
-import ssl
-import urllib3
-import os
-ssl._create_default_https_context = ssl._create_unverified_context
-urllib3.disable_warnings()
-os.environ['PYTHONHTTPSVERIFY'] = '0'
 
 import yfinance as yf
 import torch
@@ -102,8 +100,50 @@ def download_data():
     result = result.set_index(['date', 'ticker']).sort_index()
     result = result.groupby(level='ticker').ffill()
     
-    print(f"✓ Loaded {result.index.get_level_values('ticker').nunique()} ETFs")
+    print(f"Loaded {result.index.get_level_values('ticker').nunique()} ETFs")
     return result
+
+
+def synthetic_data(start='2014-01-01', end='2024-01-01', seed=42):
+    """Build deterministic OHLCV data for an offline pipeline smoke test.
+
+    The simulated returns include mild autocorrelation so the training path has
+    a learnable pattern. They are not market observations or performance proof.
+    """
+    rng = np.random.default_rng(seed)
+    dates = pd.bdate_range(start=start, end=end)
+    frames = []
+    tickers = [ticker for group in ASSET_CLASSES.values() for ticker in group]
+
+    for idx, ticker in enumerate(tickers):
+        innovations = rng.normal(0.0002, 0.012 + 0.0004 * (idx % 5), len(dates))
+        returns = np.zeros(len(dates))
+        for i in range(1, len(dates)):
+            returns[i] = 0.12 * returns[i - 1] + innovations[i]
+        close = 100.0 * np.cumprod(1.0 + returns)
+        overnight = rng.normal(0.0, 0.0015, len(dates))
+        open_ = close * (1.0 + overnight)
+        spread = np.abs(rng.normal(0.004, 0.001, len(dates)))
+        high = np.maximum(open_, close) * (1.0 + spread)
+        low = np.minimum(open_, close) * (1.0 - spread)
+        volume = rng.integers(500_000, 5_000_000, len(dates))
+        asset_class = next(
+            name for name, members in ASSET_CLASSES.items() if ticker in members
+        )
+        frames.append(pd.DataFrame({
+            'date': dates,
+            'ticker': ticker,
+            'asset_class': asset_class,
+            'open': open_,
+            'high': high,
+            'low': low,
+            'close': close,
+            'volume': volume,
+        }))
+
+    return pd.concat(frames, ignore_index=True).set_index(
+        ['date', 'ticker']
+    ).sort_index()
 
 # =============================================================================
 # FEATURE ENGINEERING
@@ -149,7 +189,7 @@ def compute_features(data):
                     'macd_8_24', 'macd_16_48', 'macd_32_96', 'breakout_20d', 'breakout_50d',
                     'price_ma_21', 'price_ma_50', 'price_ma_200']
     
-    print(f"✓ Computed {len(feature_cols)} features")
+    print(f"Computed {len(feature_cols)} features")
     return df, feature_cols
 
 # =============================================================================
@@ -180,7 +220,9 @@ def prepare_sequences(data, feature_cols, asset_class, seq_length=63):
                 continue
             sequences.append(np.nan_to_num(np.clip(seq, -5, 5), 0))
             labels.append(returns[i])
-            meta.append((ticker_data.index[i], ticker, vol[i]))
+            # The label is the return from i to i+1, so the realized P&L date is
+            # i+1. Keeping meta at i would apply the signal one day too early.
+            meta.append((ticker_data.index[i + 1], ticker, vol[i]))
     
     if not sequences:
         return None, None, None
@@ -296,18 +338,31 @@ def backtest(data, models, test_data_by_class):
     test_dates = sorted(df['date'].unique())
     rebal_dates = test_dates[::CONFIG['rebalance_days']]
     
-    daily_returns, weights = [], {}
+    daily_returns, weights, previous_weights = [], {}, {}
     for date in test_dates:
+        transaction_cost = 0.0
         if date in rebal_dates:
             day_df = df[df['date'] == date]
-            weights = {r['ticker']: r['position'] for _, r in day_df.iterrows()}
+            new_weights = {r['ticker']: r['position'] for _, r in day_df.iterrows()}
+            weights = new_weights
             leverage = sum(abs(w) for w in weights.values())
             if leverage > CONFIG['max_leverage']:
                 weights = {k: v * CONFIG['max_leverage'] / leverage for k, v in weights.items()}
+            turnover_names = set(previous_weights) | set(weights)
+            turnover = sum(
+                abs(weights.get(ticker, 0.0) - previous_weights.get(ticker, 0.0))
+                for ticker in turnover_names
+            )
+            transaction_cost = turnover * CONFIG['transaction_cost_bps'] / 10000.0
+            previous_weights = weights.copy()
         
         pnl = sum(w * returns_dict.get(t, {}).get(date, 0) for t, w in weights.items() 
                   if not np.isnan(returns_dict.get(t, {}).get(date, 0)))
-        daily_returns.append({'date': date, 'return': pnl})
+        daily_returns.append({
+            'date': date,
+            'return': pnl - transaction_cost,
+            'transaction_cost': transaction_cost,
+        })
     
     rets = pd.DataFrame(daily_returns).set_index('date')['return'].dropna()
     if len(rets) < 10:
@@ -326,14 +381,22 @@ def backtest(data, models, test_data_by_class):
 # MAIN
 # =============================================================================
 
-def run_dmn():
+def run_dmn(data=None, offline=False, output_dir='results', asset_classes=None):
     """Run full DMN training and walk-forward backtest."""
+    torch.manual_seed(CONFIG['seed'])
+    np.random.seed(CONFIG['seed'])
+    output_dir = Path(output_dir)
+    output_dir.mkdir(parents=True, exist_ok=True)
+    asset_classes = asset_classes or list(ASSET_CLASSES)
     print("="*60)
     print("DEEP MOMENTUM NETWORK")
     print("="*60)
     
     # Load data
-    data = download_data()
+    if data is None:
+        data = synthetic_data(
+            CONFIG['start_date'], CONFIG['end_date'], CONFIG['seed']
+        ) if offline else download_data()
     data, feature_cols = compute_features(data)
     data['return'] = data.groupby(level='ticker')['close'].pct_change()
     
@@ -356,7 +419,7 @@ def run_dmn():
             splits.append((train, val, test))
         train_end = val_end
     
-    print(f"✓ {len(splits)} walk-forward folds")
+    print(f"Prepared {len(splits)} walk-forward folds")
     
     # Train and test
     all_results, all_returns = [], []
@@ -369,7 +432,7 @@ def run_dmn():
         test_data = data[data.index.get_level_values('date').isin(test_dates)]
         
         models, test_by_class = {}, {}
-        for ac in ASSET_CLASSES:
+        for ac in asset_classes:
             train_seq, train_lbl, _ = prepare_sequences(train_data, feature_cols, ac)
             val_seq, val_lbl, _ = prepare_sequences(val_data, feature_cols, ac)
             test_seq, _, test_meta = prepare_sequences(test_data, feature_cols, ac)
@@ -388,15 +451,18 @@ def run_dmn():
             metrics['Fold'] = fold
             all_results.append(metrics)
             all_returns.append(returns_df)
-            print(f"  → CAGR: {metrics['CAGR%']:+.1f}% | Sharpe: {metrics['Sharpe']:.2f}")
+            print(f"  CAGR: {metrics['CAGR%']:+.1f}% | Sharpe: {metrics['Sharpe']:.2f}")
     
     # Summary
     print("\n" + "="*60)
     print("SUMMARY")
     print("="*60)
     df = pd.DataFrame(all_results)
+    if df.empty:
+        raise RuntimeError('No walk-forward folds produced results')
     print(f"Avg Sharpe: {df['Sharpe'].mean():.2f} | Avg CAGR: {df['CAGR%'].mean():.1f}%")
     print(f"Profitable: {(df['CAGR%'] > 0).sum()}/{len(df)} folds")
+    df.to_csv(output_dir / 'fold_metrics.csv', index=False)
     
     # Plot equity curve
     if all_returns:
@@ -412,11 +478,59 @@ def run_dmn():
         plt.ylabel('Cumulative Return')
         plt.grid(True, alpha=0.3)
         plt.tight_layout()
-        plt.savefig('results/equity_curve.png', dpi=150)
-        plt.show()
+        plt.savefig(output_dir / 'equity_curve.png', dpi=150)
+        plt.close()
+        combined.to_csv(output_dir / 'daily_returns.csv')
+
+    summary = {
+        'data_mode': 'synthetic' if offline else 'market',
+        'seed': CONFIG['seed'] if offline else None,
+        'folds': int(len(df)),
+        'profitable_folds': int((df['CAGR%'] > 0).sum()),
+        'mean_cagr_pct': float(df['CAGR%'].mean()),
+        'mean_sharpe': float(df['Sharpe'].mean()),
+        'mean_vol_pct': float(df['Vol%'].mean()),
+        'worst_fold_max_drawdown_pct': float(df['MaxDD%'].min()),
+        'transaction_cost_bps': float(CONFIG['transaction_cost_bps']),
+        'asset_classes': asset_classes,
+        'claim_limit': (
+            'Synthetic execution evidence only; no live or historical alpha claim.'
+            if offline else 'Market-data research run; requires independent validation.'
+        ),
+    }
+    (output_dir / 'summary.json').write_text(
+        json.dumps(summary, indent=2), encoding='utf-8'
+    )
     
     return all_results, all_returns
 
 
 if __name__ == "__main__":
-    results, returns = run_dmn()
+    parser = argparse.ArgumentParser(description='Deep Momentum Network')
+    parser.add_argument('--offline', action='store_true', help='Use deterministic synthetic data')
+    parser.add_argument('--quick', action='store_true', help='Use a compact deterministic smoke-test configuration')
+    parser.add_argument('--output-dir', default='results')
+    args = parser.parse_args()
+
+    selected_classes = None
+    if args.quick:
+        CONFIG.update({
+            'start_date': '2016-01-01',
+            'end_date': '2024-01-01',
+            'sequence_length': 21,
+            'hidden_size': 8,
+            'dropout': 0.1,
+            'batch_size': 128,
+            'epochs': 4,
+            'patience': 2,
+            'train_years': 3,
+            'val_months': 6,
+            'test_months': 6,
+        })
+        selected_classes = ['equity']
+
+    results, returns = run_dmn(
+        offline=args.offline,
+        output_dir=args.output_dir,
+        asset_classes=selected_classes,
+    )
